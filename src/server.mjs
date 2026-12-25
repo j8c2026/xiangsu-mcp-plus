@@ -509,7 +509,13 @@ export function createServer(deps = {}) {
     if (project_path !== undefined || instance_id !== undefined) return { projectPath: await projects.resolveProjectPath({ project_path, instance_id }) };
     const pids = d.listInstances().map((s) => s.pid).sort((a, b) => a - b);
     if (!pids.length) throw Error('NO_EDITOR_WINDOW: open any project window first (works are served by the XiangsuMcpPlus plugin inside it)');
-    return { pid: pids[0] };
+    // 陈旧实例记录（如提审窗关闭后残留的 pid，进程号可能已被复用）不能直接选：
+    // 逐个探测 status，第一个真活着的插件窗口才算数；全不应答才报错并列出 pid。
+    if (pids.length === 1) return { pid: pids[0] };
+    for (const pid of pids) {
+      try { await d.callPlugin('status', {}, { pid, timeoutMs: 1500 }); return { pid }; } catch { /* 继续试下一个 */ }
+    }
+    throw Error(`NO_PLUGIN_INSTANCE: no live plugin window answered (stale instance records: ${pids.join(', ')}); reopen a project window`);
   };
   const audioSourceCall = async (method, args, timeoutMs = 30000) => {
     const { project_path, instance_id, ...params } = args;
@@ -1503,6 +1509,8 @@ export function createServer(deps = {}) {
       shape: { ...target, task_id: z.string().min(1).describe('A task_id from tasks_list.') },
       run: async (a) => {
         const { project_path, instance_id, task_id } = a;
+        // 新会话缓存为空时先刷新任务列表再取，避免直接 UNKNOWN_TASK。
+        if (!seenTasks.map.has(String(task_id))) await refreshTasks(await homeWindow({ project_path, instance_id }));
         const t = seenTasks.get(task_id);
         if (t.raw.kind !== 'task') throw Error(`TASK_NOT_RECEIVABLE: ${task_id} is not an effect task (kind=${t.raw.kind})`);
         const win = await homeWindow({ project_path, instance_id });
@@ -1522,6 +1530,8 @@ export function createServer(deps = {}) {
         task_id: z.string().min(1).describe('A task_id from tasks_list (bindable=true).'),
       },
       run: async ({ path: projectDir, task_id }) => {
+        // 新会话缓存为空时先刷新任务列表再取，避免直接 UNKNOWN_TASK。
+        if (!seenTasks.map.has(String(task_id))) await refreshTasks(await homeWindow({}));
         let t = seenTasks.get(task_id);
         if (!t.raw.extra) {
           await refreshTasks(await homeWindow({}));
@@ -3425,7 +3435,13 @@ export function createServer(deps = {}) {
     if (unsupportedOwnTools.has(name)) return unknownTool(name);
     const t = own.get(name);
     if (t) {
-      const { args: cleanArgs } = normalizeIntention(args, { isOwn: true });
+      let { args: cleanArgs } = normalizeIntention(args, { isOwn: true });
+      // inspect_many 单数 guid 别名归一化（官方 inspect 参数名，调用方常混用）：
+      // 校验前转成 guids 单元素数组，不改对外 schema 契约；两者不一致时不吞，留给校验报错。
+      if (name === 'inspect_many' && typeof cleanArgs?.guid === 'string' && cleanArgs.guids === undefined) {
+        const { guid, ...rest } = cleanArgs;
+        cleanArgs = { ...rest, guids: [guid] };
+      }
       const parsed = t.schema.safeParse(cleanArgs);
       if (!parsed.success) return invalidArguments(name, parsed.error);
       try {
